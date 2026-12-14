@@ -1,0 +1,300 @@
+"""
+Gestor de contraseñas - código base (versión de consola)
+
+Sigue el diagrama de flujo del programa:
+    Inicio -> ¿existe cuenta? -> registrar (si no) -> iniciar sesión (máx. 3 intentos)
+    -> menú principal (se repite hasta elegir "Salir") -> Fin
+
+Requisitos:
+    pip install cryptography
+
+Notas de seguridad de esta versión base:
+    - La contraseña maestra NUNCA se guarda. Solo se usa para derivar la clave
+      de cifrado (PBKDF2 + sal aleatoria).
+    - La bóveda se guarda cifrada con Fernet (AES-128-CBC + HMAC, de la
+      librería "cryptography").
+    - Quedan fuera de esta base: biometría, sincronización, verificación real
+      de filtraciones con una API externa y la interfaz web/móvil.
+"""
+
+import base64
+import getpass
+import hashlib
+import json
+import os
+import secrets
+import string
+
+from cryptography.fernet import Fernet, InvalidToken
+
+# --------------------------------------------------------------------------
+# Constantes
+# --------------------------------------------------------------------------
+ARCHIVO_BOVEDA = "boveda.dat"
+MAX_INTENTOS = 3
+LONGITUD_MINIMA = 8
+ITERACIONES = 390_000
+TAMANO_SAL = 16
+
+# Contraseñas muy comunes (simulación sencilla de una lista de filtraciones)
+CONTRASENAS_COMUNES = ["123456", "password", "qwerty", "12345678", "abc123", "admin"]
+
+
+# --------------------------------------------------------------------------
+# Capa de seguridad: clave maestra y cifrado
+# --------------------------------------------------------------------------
+def derivar_clave(contrasena_maestra, sal):
+    """Deriva una clave de cifrado a partir de la contraseña maestra y una sal."""
+    clave = hashlib.pbkdf2_hmac(
+        "sha256", contrasena_maestra.encode("utf-8"), sal, ITERACIONES
+    )
+    return base64.urlsafe_b64encode(clave)
+
+
+def guardar_boveda(boveda, clave, sal):
+    """Cifra la bóveda y la escribe en disco (sal + datos cifrados)."""
+    token = Fernet(clave).encrypt(json.dumps(boveda).encode("utf-8"))
+    with open(ARCHIVO_BOVEDA, "wb") as archivo:
+        archivo.write(sal + token)
+
+
+def abrir_boveda(contrasena_maestra):
+    """
+    Intenta descifrar la bóveda con la contraseña maestra.
+    Devuelve (boveda, clave, sal) si es correcta o (None, None, None) si no.
+    """
+    with open(ARCHIVO_BOVEDA, "rb") as archivo:
+        contenido = archivo.read()
+
+    sal, token = contenido[:TAMANO_SAL], contenido[TAMANO_SAL:]
+    clave = derivar_clave(contrasena_maestra, sal)
+
+    try:
+        boveda = json.loads(Fernet(clave).decrypt(token).decode("utf-8"))
+    except InvalidToken:
+        return None, None, None
+
+    return boveda, clave, sal
+
+
+# --------------------------------------------------------------------------
+# Capa de lógica de negocio: generador y analizador
+# --------------------------------------------------------------------------
+def evaluar_fortaleza(contrasena):
+    """Clasifica la contraseña como 'débil', 'media' o 'fuerte'."""
+    puntos = 0
+
+    # Puntos por longitud
+    if len(contrasena) >= 12:
+        puntos += 2
+    elif len(contrasena) >= LONGITUD_MINIMA:
+        puntos += 1
+
+    # Un punto por cada tipo de carácter presente (for + if)
+    categorias = [
+        string.ascii_lowercase,
+        string.ascii_uppercase,
+        string.digits,
+        string.punctuation,
+    ]
+    for categoria in categorias:
+        if any(caracter in categoria for caracter in contrasena):
+            puntos += 1
+
+    # Una contraseña común siempre es débil
+    if contrasena.lower() in CONTRASENAS_COMUNES:
+        return "débil"
+
+    if puntos >= 5:
+        return "fuerte"
+    elif puntos >= 3:
+        return "media"
+    else:
+        return "débil"
+
+
+def generar_contrasena(longitud=16, usar_simbolos=True):
+    """Genera una contraseña aleatoria con un generador criptográficamente seguro."""
+    if longitud < LONGITUD_MINIMA:
+        longitud = LONGITUD_MINIMA
+
+    alfabeto = string.ascii_letters + string.digits
+    if usar_simbolos:
+        alfabeto += "!@#$%^&*()-_=+"
+
+    contrasena = ""
+    for _ in range(longitud):  # bucle for: un carácter por iteración
+        contrasena += secrets.choice(alfabeto)
+
+    return contrasena
+
+
+# --------------------------------------------------------------------------
+# Casos de uso
+# --------------------------------------------------------------------------
+def registrar_cuenta():
+    """Caso de uso: Registrar cuenta maestra (se repite mientras sea inválida)."""
+    print("\n=== Registrar cuenta maestra ===")
+
+    while True:  # bucle while: repite hasta obtener una contraseña válida
+        contrasena = getpass.getpass("Crea tu contraseña maestra: ")
+        confirmacion = getpass.getpass("Repite la contraseña: ")
+        nivel = evaluar_fortaleza(contrasena)
+
+        if len(contrasena) < LONGITUD_MINIMA:
+            print(f"Debe tener al menos {LONGITUD_MINIMA} caracteres.")
+        elif nivel == "débil":
+            print("La contraseña es débil. Mezcla mayúsculas, números y símbolos.")
+        elif contrasena != confirmacion:
+            print("Las contraseñas no coinciden.")
+        else:
+            break
+
+    sal = os.urandom(TAMANO_SAL)
+    clave = derivar_clave(contrasena, sal)
+    guardar_boveda({}, clave, sal)  # bóveda vacía y cifrada
+    print("Cuenta creada. Ahora inicia sesión.")
+
+
+def iniciar_sesion():
+    """Caso de uso: Iniciar sesión (máximo MAX_INTENTOS intentos)."""
+    print("\n=== Iniciar sesión ===")
+    intentos = 0
+
+    while intentos < MAX_INTENTOS:  # bucle while con contador de intentos
+        contrasena = getpass.getpass("Contraseña maestra: ")
+        boveda, clave, sal = abrir_boveda(contrasena)
+
+        if boveda is not None:
+            print("Acceso concedido.")
+            return boveda, clave, sal
+        else:
+            intentos += 1
+            print(f"Contraseña incorrecta. Intentos restantes: {MAX_INTENTOS - intentos}")
+
+    print("Acceso bloqueado por demasiados intentos fallidos.")
+    return None, None, None
+
+
+def guardar_credencial(boveda, clave, sal):
+    """Caso de uso: Guardar credencial."""
+    print("\n=== Guardar credencial ===")
+    servicio = input("Servicio (por ejemplo, correo): ").strip()
+    usuario = input("Usuario: ").strip()
+
+    if servicio == "" or usuario == "":
+        print("El servicio y el usuario no pueden estar vacíos.")
+        return
+
+    opcion = input("¿Generar contraseña automática? (s/n): ").strip().lower()
+    if opcion == "s":
+        contrasena = generar_contrasena()
+        print(f"Contraseña generada: {contrasena}")
+    else:
+        contrasena = getpass.getpass("Contraseña: ")
+
+    boveda[servicio] = {"usuario": usuario, "contrasena": contrasena}
+    guardar_boveda(boveda, clave, sal)
+
+    nivel = evaluar_fortaleza(contrasena)
+    print(f"Credencial guardada. Fortaleza de la contraseña: {nivel}.")
+
+
+def consultar_credenciales(boveda):
+    """Caso de uso: Consultar y copiar credencial (aquí se muestra en pantalla)."""
+    print("\n=== Consultar credenciales ===")
+
+    if len(boveda) == 0:
+        print("La bóveda está vacía.")
+        return
+
+    busqueda = input("Busca un servicio (deja vacío para ver todos): ").strip().lower()
+    coincidencias = 0
+
+    for servicio, datos in boveda.items():  # bucle for: recorre la bóveda
+        if busqueda == "" or busqueda in servicio.lower():
+            print(f"- {servicio} | usuario: {datos['usuario']} | contraseña: {datos['contrasena']}")
+            coincidencias += 1
+
+    if coincidencias == 0:
+        print("No se encontraron coincidencias.")
+
+
+def opcion_generar():
+    """Caso de uso: Generar contraseña segura."""
+    print("\n=== Generar contraseña segura ===")
+    texto = input("Longitud (Enter para 16): ").strip()
+
+    if texto.isdigit():
+        longitud = int(texto)
+    else:
+        longitud = 16
+
+    simbolos = input("¿Incluir símbolos? (s/n): ").strip().lower() != "n"
+    print(f"Contraseña generada: {generar_contrasena(longitud, simbolos)}")
+
+
+def verificar_boveda(boveda):
+    """Caso de uso: Verificar fortaleza (y lista local de contraseñas comunes)."""
+    print("\n=== Verificar fortaleza de las credenciales ===")
+
+    if len(boveda) == 0:
+        print("La bóveda está vacía.")
+        return
+
+    for servicio, datos in boveda.items():
+        nivel = evaluar_fortaleza(datos["contrasena"])
+
+        if datos["contrasena"].lower() in CONTRASENAS_COMUNES:
+            print(f"- {servicio}: ¡aparece en la lista de contraseñas comunes!")
+        elif nivel == "fuerte":
+            print(f"- {servicio}: fuerte")
+        elif nivel == "media":
+            print(f"- {servicio}: media (conviene reforzarla)")
+        else:
+            print(f"- {servicio}: débil (cámbiala)")
+
+
+# --------------------------------------------------------------------------
+# Menú principal y punto de entrada
+# --------------------------------------------------------------------------
+def menu_principal(boveda, clave, sal):
+    """Muestra el menú en bucle hasta que el usuario elige salir."""
+    while True:  # bucle while True: se rompe con 'break' al elegir la opción 0
+        print("\n===== MENÚ PRINCIPAL =====")
+        print("1. Guardar credencial")
+        print("2. Consultar credenciales")
+        print("3. Generar contraseña segura")
+        print("4. Verificar fortaleza de la bóveda")
+        print("0. Salir")
+        opcion = input("Elige una opción: ").strip()
+
+        if opcion == "1":
+            guardar_credencial(boveda, clave, sal)
+        elif opcion == "2":
+            consultar_credenciales(boveda)
+        elif opcion == "3":
+            opcion_generar()
+        elif opcion == "4":
+            verificar_boveda(boveda)
+        elif opcion == "0":
+            print("Sesión cerrada. ¡Hasta pronto!")
+            break
+        else:
+            print("Opción inválida. Intenta de nuevo.")
+
+
+def main():
+    if not os.path.exists(ARCHIVO_BOVEDA):
+        registrar_cuenta()
+
+    boveda, clave, sal = iniciar_sesion()
+
+    if boveda is None:
+        return  # acceso bloqueado: el programa termina
+
+    menu_principal(boveda, clave, sal)
+
+
+if __name__ == "__main__":
+    main()
